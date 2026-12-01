@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum HostsFileEditor {
@@ -99,8 +100,46 @@ public final class HostsBlocker {
         return HostsFileEditor.isBlocked(content: content)
     }
 
+    public static func isHelperHierarchySecure(helperPath: String = HostsBlocker.helperPath) -> Bool {
+        guard helperPath.hasPrefix("/"), !helperPath.hasSuffix("/") else { return false }
+        let components = helperPath.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
+        guard !components.isEmpty else { return false }
+        for comp in components {
+            if comp.isEmpty || comp == "." || comp == ".." {
+                return false
+            }
+        }
+
+        var pathsToCheck: [(path: String, isLeaf: Bool)] = [("/", false)]
+        var built = ""
+        for (idx, comp) in components.enumerated() {
+            built += "/" + comp
+            pathsToCheck.append((built, idx == components.count - 1))
+        }
+
+        for item in pathsToCheck {
+            var st = stat()
+            guard lstat(item.path, &st) == 0 else { return false }
+
+            let fileType = st.st_mode & S_IFMT
+            if item.isLeaf {
+                guard fileType == S_IFREG else { return false }
+            } else {
+                guard fileType == S_IFDIR else { return false }
+            }
+
+            // Must be owned by root and not group- or world-writable.
+            guard st.st_uid == 0, (st.st_mode & 0o022) == 0 else {
+                return false
+            }
+        }
+        return true
+    }
+
     public func isHelperInstalled() -> Bool {
-        guard FileManager.default.isExecutableFile(atPath: Self.helperPath) else {
+        guard Self.isHelperHierarchySecure(),
+              FileManager.default.isExecutableFile(atPath: Self.helperPath)
+        else {
             return false
         }
         let process = Process()
@@ -140,17 +179,23 @@ public final class HostsBlocker {
 
         return [
             "set -e",
-            "mkdir -p /usr/local/libexec",
+            "/bin/mkdir -p /usr/local/libexec",
+            "/usr/sbin/chown root:wheel /usr/local/libexec",
+            "/bin/chmod 755 /usr/local/libexec",
+            "/bin/rm -f '\(helperPath).tmp'",
             "printf '%s' '\(scriptB64)' | /usr/bin/base64 -D > '\(helperPath).tmp'",
-            "chown root:wheel '\(helperPath).tmp'",
-            "chmod 755 '\(helperPath).tmp'",
-            "mv -f '\(helperPath).tmp' '\(helperPath)'",
-            "mkdir -p /etc/sudoers.d",
+            "/usr/sbin/chown root:wheel '\(helperPath).tmp'",
+            "/bin/chmod 755 '\(helperPath).tmp'",
+            "/bin/mv -f '\(helperPath).tmp' '\(helperPath)'",
+            "/bin/mkdir -p /etc/sudoers.d",
+            "/usr/sbin/chown root:wheel /etc/sudoers.d",
+            "/bin/chmod 755 /etc/sudoers.d",
+            "/bin/rm -f '\(sudoersPath).tmp'",
             "printf '%s' '\(sudoersB64)' | /usr/bin/base64 -D > '\(sudoersPath).tmp'",
-            "chown root:wheel '\(sudoersPath).tmp'",
-            "chmod 440 '\(sudoersPath).tmp'",
+            "/usr/sbin/chown root:wheel '\(sudoersPath).tmp'",
+            "/bin/chmod 440 '\(sudoersPath).tmp'",
             "/usr/sbin/visudo -cf '\(sudoersPath).tmp'",
-            "mv -f '\(sudoersPath).tmp' '\(sudoersPath)'",
+            "/bin/mv -f '\(sudoersPath).tmp' '\(sudoersPath)'",
         ].joined(separator: "; ")
     }
 
@@ -166,6 +211,9 @@ public final class HostsBlocker {
     }
 
     private func runViaHelper(action: String) throws {
+        guard Self.isHelperHierarchySecure() else {
+            throw HostsBlockerError.commandFailed("Helper path or parent directory has insecure permissions; refusing to run as root.")
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
         process.arguments = ["-n", Self.helperPath, action]
