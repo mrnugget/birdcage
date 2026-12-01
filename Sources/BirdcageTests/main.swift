@@ -84,9 +84,23 @@ do {
     checkShellSyntax(HostsBlocker.helperScriptSource(), label: "Helper script")
     let installCmd = HostsBlocker.installHelperShellCommand(username: "mrnugget")
     expect(!installCmd.contains("; ;"), "Install command must not contain empty '; ;' statements")
+    expect(installCmd.contains("/usr/sbin/chown root:wheel /usr/local/libexec"), "Install command should lock down /usr/local/libexec owner")
+    expect(installCmd.contains("/bin/chmod 755 /usr/local/libexec"), "Install command should lock down /usr/local/libexec mode")
     checkShellSyntax(installCmd, label: "Install helper command")
     checkShellSyntax(HostsBlocker.directActionShellCommand(action: "block"), label: "Direct block command")
     checkShellSyntax(HostsBlocker.directActionShellCommand(action: "unblock"), label: "Direct unblock command")
+
+    let userTmpHelper = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("birdcage-insecure-\(UUID().uuidString)")
+    try! "#!/bin/sh\necho hi\n".write(to: userTmpHelper, atomically: true, encoding: .utf8)
+    defer { try? FileManager.default.removeItem(at: userTmpHelper) }
+    expect(!HostsBlocker.isHelperHierarchySecure(helperPath: userTmpHelper.path), "User-owned or world-writable ancestor helper path must be rejected")
+
+    let symlinkToRootBin = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("birdcage-symlink-\(UUID().uuidString)")
+    try! FileManager.default.createSymbolicLink(atPath: symlinkToRootBin.path, withDestinationPath: "/bin/sh")
+    defer { try? FileManager.default.removeItem(at: symlinkToRootBin) }
+    expect(!HostsBlocker.isHelperHierarchySecure(helperPath: symlinkToRootBin.path), "Symlink pointing to a root binary must be rejected")
+    expect(!HostsBlocker.isHelperHierarchySecure(helperPath: "/bin/../bin/sh"), "Dot-dot segments in helper path must be rejected")
+    expect(HostsBlocker.isHelperHierarchySecure(helperPath: "/bin/sh"), "Root-owned /bin/sh with root-owned 0755 ancestors should pass")
 
     // Verify generated sudoers line parses with visudo -cf
     let tmpSudoers = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("birdcage-sudoers-\(UUID().uuidString)")
